@@ -9,7 +9,7 @@
 #   their config folder read-only and copy the files in.
 # - TLS is terminated by the Coolify proxy: no published nginx ports and no certificate mounts.
 # - browsermesh: headless browser the Dify test agent drives over MCP (http://browsermesh:8932/mcp).
-#   No auth, so internal network only; never give it a domain. Its login states (browsermesh_states) stay
+#   Needs BROWSERMESH_TOKEN as a bearer token; internal network only, never give it a domain. Its login states (browsermesh_states) stay
 #   in its own container; local_sandbox does not mount them.
 
 services:
@@ -766,16 +766,16 @@ services:
     - sh
     - -c
     - "cp /dify-ssrf/squid-agent.conf.template /etc/squid/squid.conf.template && cp /dify-ssrf/squid-common.conf.template /etc/squid/dify_common.conf.template && cp /dify-ssrf/docker-agent-entrypoint.sh /docker-entrypoint.sh && sed -i 's/\r$$//' /docker-entrypoint.sh && chmod +x /docker-entrypoint.sh && /docker-entrypoint.sh"
-    networks:
-    - default
-    - local_sandbox_proxy_network
     environment:
       SSRF_HTTP_PORT: ${SSRF_HTTP_PORT:-3128}
       SSRF_COREDUMP_DIR: ${SSRF_COREDUMP_DIR:-/var/spool/squid}
-      SSRF_PROXY_ALLOW_PRIVATE_IPS: ${SSRF_PROXY_ALLOW_PRIVATE_IPS:-}
-      SSRF_PROXY_ALLOW_PRIVATE_DOMAINS: ${SSRF_PROXY_ALLOW_PRIVATE_DOMAINS:-}
+      SSRF_PROXY_ALLOW_PRIVATE_IPS: ''
+      SSRF_PROXY_ALLOW_PRIVATE_DOMAINS: ''
       COREDUMP_DIR: ${SSRF_COREDUMP_DIR:-/var/spool/squid}
       HTTP_PORT: ${SSRF_HTTP_PORT:-3128}
+    networks:
+    - default
+    - local_sandbox_proxy_network
   ssrf_proxy:
     image: ubuntu/squid:latest
     restart: always
@@ -866,6 +866,8 @@ services:
     build:
       context: ./browsermesh
     restart: always
+    environment:
+      MCP_PROXY_AUTH_TOKEN: ${BROWSERMESH_TOKEN:-}
     init: true
     shm_size: 1gb
     volumes:
