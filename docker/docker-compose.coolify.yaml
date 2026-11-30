@@ -11,6 +11,9 @@
 # - browsermesh: headless browser the Dify test agent drives over MCP (http://browsermesh:8932/mcp).
 #   Needs BROWSERMESH_TOKEN as a bearer token; internal network only, never give it a domain. Its login states (browsermesh_states) stay
 #   in its own container; local_sandbox does not mount them.
+# - Coolify gives every container every stack variable and overrides compose values of the same name, so
+#   local_sandbox starts under env -i with only its own environment keys, and agent_ssrf_proxy unsets the
+#   private allow lists in its entrypoint.
 
 services:
   init_permissions:
@@ -559,12 +562,10 @@ services:
       WORKER_TIMEOUT: ${SANDBOX_WORKER_TIMEOUT:-15}
   local_sandbox:
     image: langgenius/dify-agent-local-sandbox:1.20.0
-    command:
-    - shellctl
-    - serve
-    - --listen
-    - 0.0.0.0:5004
-    - --require-auth-token
+    entrypoint:
+    - sh
+    - -c
+    - set --; for v in SHELLCTL_AUTH_TOKEN HTTP_PROXY HTTPS_PROXY NO_PROXY DOTNET_ROOT PATH LD_LIBRARY_PATH PLAYWRIGHT_BROWSERS_PATH FONTCONFIG_FILE DOTNET_CLI_TELEMETRY_OPTOUT DOTNET_NOLOGO BOARD_PACKAGES_TOKEN BOARD_RUN_SECONDS NPM_CONFIG_USERCONFIG NUGET_COMMON_APPLICATION_DATA SHELLCTL_LANDLOCK_RO_PATHS HOME USER LANG LANGUAGE LC_ALL TZ TERM HOSTNAME SHELL; do if val="$$(printenv "$$v")"; then set -- "$$@" "$$v=$$val"; fi; done; exec env -i "$$@" tini -g -- shellctl serve --listen 0.0.0.0:5004 --require-auth-token
     restart: always
     depends_on:
       sandbox_tools:
@@ -765,7 +766,7 @@ services:
     entrypoint:
     - sh
     - -c
-    - "cp /dify-ssrf/squid-agent.conf.template /etc/squid/squid.conf.template && cp /dify-ssrf/squid-common.conf.template /etc/squid/dify_common.conf.template && cp /dify-ssrf/docker-agent-entrypoint.sh /docker-entrypoint.sh && sed -i 's/\r$$//' /docker-entrypoint.sh && chmod +x /docker-entrypoint.sh && /docker-entrypoint.sh"
+    - "cp /dify-ssrf/squid-agent.conf.template /etc/squid/squid.conf.template && cp /dify-ssrf/squid-common.conf.template /etc/squid/dify_common.conf.template && cp /dify-ssrf/docker-agent-entrypoint.sh /docker-entrypoint.sh && sed -i 's/\r$$//' /docker-entrypoint.sh && chmod +x /docker-entrypoint.sh && unset SSRF_PROXY_ALLOW_PRIVATE_DOMAINS SSRF_PROXY_ALLOW_PRIVATE_IPS && /docker-entrypoint.sh"
     environment:
       SSRF_HTTP_PORT: ${SSRF_HTTP_PORT:-3128}
       SSRF_COREDUMP_DIR: ${SSRF_COREDUMP_DIR:-/var/spool/squid}
