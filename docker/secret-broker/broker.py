@@ -20,10 +20,11 @@ from urllib.parse import parse_qs, urlsplit
 SANDBOX_REPO = "noorjobsab/dify-sandbox"
 MAX_TTL = 7200
 PORT = 8080
-SANDBOX_PATHS = ("/git/", "/config", "/alpha")
+SANDBOX_PATHS = ("/git/", "/config", "/alpha", "/logs/")
 ZERO = "0" * 40
 # Only the smart-HTTP endpoints; the strict owner and name characters keep "..", "%" and the like out of the upstream path.
 GIT_PATH = re.compile(r"/git/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/(info/refs|git-upload-pack|git-receive-pack)")
+LOG_PATH = re.compile(r"/logs/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/([0-9]+)")  # owner, repo, Actions job id
 REF_UPDATE = re.compile(r"([0-9a-f]{40}) ([0-9a-f]{40}) (\S+)")
 REQUEST_DROP = {"host", "content-length", "transfer-encoding", "connection", "keep-alive", "te", "trailer",
                 "upgrade", "expect", "proxy-authorization", "authorization", "x-board-ticket"}
@@ -195,6 +196,8 @@ def make_server(env, port=PORT):
                     return self._config(scope)
                 if path == "/alpha" and self.command == "GET":
                     return self._alpha(scope)
+                if path.startswith("/logs/") and self.command == "GET":
+                    return self._job_log(scope, path)
             log("other", "-", "-", "denied", 404)
             self._send(404, "not found")
 
@@ -309,6 +312,51 @@ def make_server(env, port=PORT):
                 return self._send(403, "no alpha login in scope")
             log("alpha", "-", "-", "allowed", 200)
             self._send(200, f"ALPHA_TEST_EMAIL={env.get('ALPHA_TEST_EMAIL', '')}\nALPHA_TEST_PASSWORD={env.get('ALPHA_TEST_PASSWORD', '')}\n")
+
+        def _job_log(self, scope, path):
+            """An Actions job's log, for a repo the ticket may read; the API answers with a signed URL to follow."""
+            match = LOG_PATH.fullmatch(path)
+            if not match:
+                log("logs", "-", "-", "denied", 404)
+                return self._send(404, "not found")
+            owner, name, job = match.groups()
+            repo = f"{owner}/{name}".lower()
+            if repo not in scope["read"]:
+                log("logs", repo, job, "denied", 403)
+                return self._send(403, f"{repo} is not open for read")
+            url = env.get("BROKER_GITHUB_API_URL", "https://api.github.com") + f"/repos/{repo}/actions/jobs/{job}/logs"
+            headers = {"Authorization": "Bearer " + env.get("BOARD_BOT_PAT", ""), "User-Agent": "secret-broker",
+                       "Accept": "application/vnd.github+json"}
+            try:
+                resp, conn = self._get(url, headers)
+                if resp.status in (301, 302, 303, 307, 308) and resp.getheader("Location"):
+                    location = resp.getheader("Location")
+                    conn.close()
+                    resp, conn = self._get(location, {"User-Agent": "secret-broker"})  # signed URL: no token
+            except OSError:
+                log("logs", repo, job, "failed", 502)
+                return self._send(502, "github unreachable")
+            log("logs", repo, job, "allowed", resp.status)
+            try:
+                self.send_response(resp.status)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                while chunk := resp.read1(65536):
+                    self.wfile.write(chunk)
+            finally:
+                conn.close()  # no Content-Length: HTTP/1.0 ends the body with the connection
+
+        @staticmethod
+        def _get(url, headers):
+            up = urlsplit(url)
+            conn_class = http.client.HTTPSConnection if up.scheme == "https" else http.client.HTTPConnection
+            conn = conn_class(up.netloc, timeout=120)
+            try:
+                conn.request("GET", up.path + ("?" + up.query if up.query else ""), headers=headers)
+                return conn.getresponse(), conn
+            except OSError:
+                conn.close()
+                raise
 
         def _body(self):
             """The request body as sent, with chunked transfer encoding undone."""
