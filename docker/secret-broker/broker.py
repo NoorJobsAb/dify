@@ -20,11 +20,12 @@ from urllib.parse import parse_qs, urlsplit
 SANDBOX_REPO = "noorjobsab/dify-sandbox"
 MAX_TTL = 7200
 PORT = 8080
-SANDBOX_PATHS = ("/git/", "/config", "/alpha", "/logs/")
+SANDBOX_PATHS = ("/git/", "/config", "/alpha", "/logs/", "/rerun/")
 ZERO = "0" * 40
 # Only the smart-HTTP endpoints; the strict owner and name characters keep "..", "%" and the like out of the upstream path.
 GIT_PATH = re.compile(r"/git/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/(info/refs|git-upload-pack|git-receive-pack)")
 LOG_PATH = re.compile(r"/logs/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/([0-9]+)")  # owner, repo, Actions job id
+RERUN_PATH = re.compile(r"/rerun/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/([0-9]+)")  # owner, repo, Actions run id
 REF_UPDATE = re.compile(r"([0-9a-f]{40}) ([0-9a-f]{40}) (\S+)")
 REQUEST_DROP = {"host", "content-length", "transfer-encoding", "connection", "keep-alive", "te", "trailer",
                 "upgrade", "expect", "proxy-authorization", "authorization", "x-board-ticket"}
@@ -62,7 +63,7 @@ def normalize_scope(request, preview):
         read = {r for r in read if r == SANDBOX_REPO}
         push = {p for p in push if p[0] == SANDBOX_REPO}
     return {"read": read, "push": push, "doppler": doppler,
-            "alpha_login": bool(request.get("alpha_login")), "ttl": ttl}
+            "alpha_login": bool(request.get("alpha_login")), "ttl": ttl, "reruns": set()}
 
 
 def parse_ref_updates(body):
@@ -153,6 +154,7 @@ def _key_ok(given, expected):
 
 def make_server(env, port=PORT):
     tickets = Tickets()
+    reruns = threading.Lock()  # guards each scope's "reruns": one re-run per run and ticket
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 60  # socket reads and writes; a silent client cannot hold a thread forever
@@ -198,6 +200,8 @@ def make_server(env, port=PORT):
                     return self._alpha(scope)
                 if path.startswith("/logs/") and self.command == "GET":
                     return self._job_log(scope, path)
+                if path.startswith("/rerun/") and self.command == "POST":
+                    return self._rerun(scope, path)
             log("other", "-", "-", "denied", 404)
             self._send(404, "not found")
 
@@ -324,15 +328,12 @@ def make_server(env, port=PORT):
             if repo not in scope["read"]:
                 log("logs", repo, job, "denied", 403)
                 return self._send(403, f"{repo} is not open for read")
-            url = env.get("BROKER_GITHUB_API_URL", "https://api.github.com") + f"/repos/{repo}/actions/jobs/{job}/logs"
-            headers = {"Authorization": "Bearer " + env.get("BOARD_BOT_PAT", ""), "User-Agent": "secret-broker",
-                       "Accept": "application/vnd.github+json"}
             try:
-                resp, conn = self._get(url, headers)
+                resp, conn = self._api("GET", self._api_url(f"/repos/{repo}/actions/jobs/{job}/logs"), self._token())
                 if resp.status in (301, 302, 303, 307, 308) and resp.getheader("Location"):
                     location = resp.getheader("Location")
                     conn.close()
-                    resp, conn = self._get(location, {"User-Agent": "secret-broker"})  # signed URL: no token
+                    resp, conn = self._api("GET", location, {"User-Agent": "secret-broker"})  # signed URL: no token
             except OSError:
                 log("logs", repo, job, "failed", 502)
                 return self._send(502, "github unreachable")
@@ -346,13 +347,64 @@ def make_server(env, port=PORT):
             finally:
                 conn.close()  # no Content-Length: HTTP/1.0 ends the body with the connection
 
+        def _rerun(self, scope, path):
+            """Re-runs the failed jobs of an Actions run on one of the ticket's push branches, once per run."""
+            match = RERUN_PATH.fullmatch(path)
+            if not match:
+                log("rerun", "-", "-", "denied", 404)
+                return self._send(404, "not found")
+            owner, name, run = match.groups()
+            repo = f"{owner}/{name}".lower()
+            branches = {b for r, b in scope["push"] if r == repo}
+            if not branches:
+                log("rerun", repo, run, "denied", 403)
+                return self._send(403, f"{repo} is not open for push")
+            try:
+                resp, conn = self._api("GET", self._api_url(f"/repos/{repo}/actions/runs/{run}"), self._token())
+                try:
+                    status, body = resp.status, resp.read()
+                finally:
+                    conn.close()
+                try:
+                    branch = json.loads(body).get("head_branch") if status == 200 else None
+                except (ValueError, AttributeError):
+                    branch = None
+                if branch not in branches:
+                    log("rerun", repo, run, "denied", 403)
+                    return self._send(403, f"run {run} is not on a branch of this ticket")
+                with reruns:
+                    done = run in scope["reruns"]
+                    scope["reruns"].add(run)
+                if done:
+                    log("rerun", repo, run, "denied", 409)
+                    return self._send(409, f"run {run} was already re-run once")
+                resp, conn = self._api("POST", self._api_url(f"/repos/{repo}/actions/runs/{run}/rerun-failed-jobs"),
+                                       self._token())
+                try:
+                    status, body = resp.status, resp.read()
+                finally:
+                    conn.close()
+            except OSError:
+                log("rerun", repo, run, "failed", 502)
+                return self._send(502, "github unreachable")
+            log("rerun", repo, run, "allowed", status)
+            self._send(status, body, "application/json")
+
+        def _token(self):
+            return {"Authorization": "Bearer " + env.get("BOARD_BOT_PAT", ""), "User-Agent": "secret-broker",
+                    "Accept": "application/vnd.github+json"}
+
         @staticmethod
-        def _get(url, headers):
+        def _api_url(path):
+            return env.get("BROKER_GITHUB_API_URL", "https://api.github.com") + path
+
+        @staticmethod
+        def _api(method, url, headers):
             up = urlsplit(url)
             conn_class = http.client.HTTPSConnection if up.scheme == "https" else http.client.HTTPConnection
             conn = conn_class(up.netloc, timeout=120)
             try:
-                conn.request("GET", up.path + ("?" + up.query if up.query else ""), headers=headers)
+                conn.request(method, up.path + ("?" + up.query if up.query else ""), headers=headers)
                 return conn.getresponse(), conn
             except OSError:
                 conn.close()
